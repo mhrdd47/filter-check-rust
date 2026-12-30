@@ -1,13 +1,12 @@
-// filter-check-rust: check a host from check-host.net nodes + local checks,
+// filter-check-rust: check a host from check-host.net + Globalping Iran nodes,
 // with Iran filtering detection. Zero external crates; HTTPS via system curl.
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpStream, ToSocketAddrs};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::io::{self, IsTerminal, Write};
+use std::net::IpAddr;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
 const API: &str = "https://check-host.net";
 const GP_API: &str = "https://api.globalping.io/v1";
 
@@ -95,9 +94,12 @@ impl<'a> P<'a> {
 fn parse_json(s:&str)->Result<Json,String>{ P{b:s.as_bytes(),i:0}.val() }
 
 // ---------- HTTP via curl ----------
-fn curl_get(url:&str)->Result<String,String>{
+fn curl_get(url:&str)->Result<String,String>{ curl_get_timeout(url,30) }
+fn curl_get_timeout(url:&str, secs:u64)->Result<String,String>{
+    let timeout=secs.to_string();
+    let ua=format!("filter-check-rust/{}",VERSION);
     let out=Command::new("curl")
-        .args(["-sS","--max-time","30","-H","Accept: application/json","-A","filter-check-rust/0.1",url])
+        .args(["-sS","--max-time",&timeout,"-H","Accept: application/json","-A",&ua,url])
         .output().map_err(|e| format!("cannot run curl ({}). Install curl: apt install curl", e))?;
     if !out.status.success(){
         return Err(format!("curl failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
@@ -105,9 +107,10 @@ fn curl_get(url:&str)->Result<String,String>{
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 fn curl_post_json(url:&str, body:&str)->Result<(u16,String),String>{
+    let ua=format!("filter-check-rust/{}",VERSION);
     let out=Command::new("curl")
         .args(["-sS","--max-time","60","-w","\n%{http_code}","-H","Content-Type: application/json",
-               "-H","Accept: application/json","-A","filter-check-rust/0.1","-d",body,url])
+               "-H","Accept: application/json","-A",&ua,"-d",body,url])
         .output().map_err(|e| format!("cannot run curl ({}). Install curl: apt install curl", e))?;
     let text=String::from_utf8_lossy(&out.stdout).to_string();
     let (body,code)=match text.rsplit_once('\n'){
@@ -120,8 +123,9 @@ fn curl_post_json(url:&str, body:&str)->Result<(u16,String),String>{
     Ok((code,body))
 }
 fn curl_get_status(url:&str)->Result<(u16,String),String>{
+    let ua=format!("filter-check-rust/{}",VERSION);
     let out=Command::new("curl")
-        .args(["-sS","--max-time","60","-w","\n%{http_code}","-H","Accept: application/json","-A","filter-check-rust/0.1",url])
+        .args(["-sS","--max-time","60","-w","\n%{http_code}","-H","Accept: application/json","-A",&ua,url])
         .output().map_err(|e| format!("cannot run curl ({})", e))?;
     let text=String::from_utf8_lossy(&out.stdout).to_string();
     match text.rsplit_once('\n'){
@@ -260,6 +264,35 @@ fn host_port(host:&str,port:u16)->String{
     if host.contains(':'){ format!("[{}]:{}",host,port) } else { format!("{}:{}",host,port) }
 }
 
+// ---------- this server's public IP ----------
+fn parse_public_ip(body:&str)->Option<String>{
+    body.split_whitespace().find_map(|tok|tok.parse::<IpAddr>().ok().map(|ip|ip.to_string()))
+}
+fn detect_public_ip()->Result<String,String>{
+    let mut last=String::new();
+    for url in ["https://api.ipify.org","https://icanhazip.com","https://ifconfig.me/ip"]{
+        match curl_get_timeout(url,10){
+            Ok(body)=>{ if let Some(ip)=parse_public_ip(&body){return Ok(ip);}
+                        last=format!("{} returned no IP",url); }
+            Err(e)=>last=e,
+        }
+    }
+    Err(format!("could not detect this server's public IP ({}) - enter an IP/domain manually",last))
+}
+/// Empty input = this server's public IP (shown before the check).
+/// Note: behind NAT this is the NAT egress IP, and on IPv6-only setups it
+/// may be an IPv6 address; it may differ from your tunnel/listen IP.
+fn resolve_host_input(raw:&str)->Result<String,String>{
+    if raw.trim().is_empty(){
+        println!("{} detecting this server's public IP...",cyan("→"));
+        let ip=detect_public_ip()?;
+        println!("{} this server's public IP: {} {}",green("✓"),bold(&ip),
+            dim("(auto-detected; behind NAT this is the egress IP)"));
+        return Ok(ip);
+    }
+    validate_host(raw)
+}
+
 // ---------- full check + table + verdict ----------
 #[derive(Clone,PartialEq)]
 enum Scope{ All, Sample, IranOnly }
@@ -279,10 +312,138 @@ fn pick_nodes(all:&[Node], scope:&Scope)->Vec<Node>{
         }
     }
 }
-fn cell_disp(c:&Cell,w:usize)->String{
-    let t=if c.text.chars().count()>w{ c.text.chars().take(w-1).collect::<String>()+"…" } else { c.text.clone() };
-    let padded=format!("{:<width$}",t,width=w);
-    match c.ok{ Some(true)=>green(&padded), Some(false)=>red(&padded), None=>yellow(&padded) }
+
+// ---------- ordered tables ----------
+#[derive(Clone)]
+struct TableCell{ text:String, kind:u8 } // 0 plain 1 green 2 red 3 yellow 4 magenta 5 dim 6 cyan 7 bold
+fn tc(text:impl Into<String>)->TableCell{ TableCell{text:text.into(),kind:0} }
+fn tc_kind(text:impl Into<String>,kind:u8)->TableCell{ TableCell{text:text.into(),kind} }
+fn tc_cell(c:&Cell)->TableCell{
+    TableCell{text:c.text.clone(),kind:match c.ok{Some(true)=>1,Some(false)=>2,None=>3}}
+}
+#[derive(Clone)]
+enum TableRow{ Section(String,u8), Cells(Vec<TableCell>) }
+fn terminal_width()->usize{
+    if let Ok(v)=std::env::var("COLUMNS"){
+        if let Ok(n)=v.trim().parse::<usize>(){ if n>=60{return n.min(160);} }
+    }
+    if io::stdout().is_terminal(){
+        if let Ok(out)=Command::new("tput").arg("cols").output(){
+            if let Ok(n)=String::from_utf8_lossy(&out.stdout).trim().parse::<usize>(){
+                if n>=60{return n.min(160);}
+            }
+        }
+    }
+    120
+}
+fn wrap_text(text:&str,width:usize)->Vec<String>{
+    if width==0{return vec![String::new()];}
+    let mut lines=Vec::new(); let mut cur=String::new();
+    for word in text.split_whitespace(){
+        let mut w=word.to_string();
+        while w.chars().count()>width{
+            if !cur.is_empty(){lines.push(cur);cur=String::new();}
+            lines.push(w.chars().take(width).collect());
+            w=w.chars().skip(width).collect();
+        }
+        if cur.is_empty(){cur=w;}
+        else if cur.chars().count()+1+w.chars().count()<=width{cur.push(' ');cur.push_str(&w);}
+        else{lines.push(cur);cur=w;}
+    }
+    if !cur.is_empty()||lines.is_empty(){lines.push(cur);}
+    lines
+}
+fn fit_widths(headers:&[&str],rows:&[TableRow],term:usize)->Vec<usize>{
+    let n=headers.len();
+    let overhead=3*n+1;
+    let avail=term.saturating_sub(overhead).max(n*6);
+    let mut widths:Vec<usize>=headers.iter().map(|h|h.chars().count()).collect();
+    for row in rows{ if let TableRow::Cells(cells)=row{
+        for (i,c) in cells.iter().enumerate().take(n){
+            widths[i]=widths[i].max(c.text.chars().count());
+        }
+    }}
+    // cap very wide columns; wrapping handles the rest (no truncation)
+    for w in widths.iter_mut(){ *w=(*w).min(38); }
+    let mins:Vec<usize>=headers.iter().enumerate()
+        .map(|(i,h)|widths[i].min(h.chars().count().max(7))).collect();
+    while widths.iter().sum::<usize>()>avail{
+        let Some((i,_))=widths.iter().enumerate()
+            .filter(|(i,w)|**w>mins[*i]).max_by_key(|(_,w)|**w) else{break};
+        widths[i]-=1;
+    }
+    // grow toward terminal width, widest first, but cap growth so small
+    // tables (e.g. 3-column summary) do not stretch absurdly wide
+    let caps:Vec<usize>=widths.iter().map(|w|(*w+12).min(44)).collect();
+    let mut order:Vec<usize>=(0..n).collect();
+    order.sort_by_key(|i|std::cmp::Reverse(widths[*i]));
+    let mut k=0;
+    while widths.iter().sum::<usize>()<avail && order.iter().any(|i|widths[*i]<caps[*i]){
+        let i=order[k%order.len()];
+        if widths[i]<caps[i]{widths[i]+=1;}
+        k+=1;
+        if k>avail*4{break;}
+    }
+    widths
+}
+fn paint(kind:u8,s:&str)->String{
+    match kind{1=>green(s),2=>red(s),3=>yellow(s),4=>magenta(s),5=>dim(s),6=>cyan(s),7=>bold(s),_=>s.to_string()}
+}
+fn render_table_width(title:Option<(&str,u8)>,headers:&[&str],rows:&[TableRow],term:usize)->String{
+    let widths=fit_widths(headers,rows,term);
+    let total:usize=widths.iter().sum::<usize>()+3*headers.len()+1;
+    let border=|l:&str,m:&str,r:&str|{
+        let parts:Vec<String>=widths.iter().map(|w|"─".repeat(w+2)).collect();
+        dim(&format!("{}{}{}",l,parts.join(m),r))
+    };
+    let mut out=String::new();
+    if let Some((t,kind))=title{
+        out.push_str(&format!("
+{}
+",paint(kind,&bold(&format!("┌─ {} {}",t,"─".repeat(total.saturating_sub(t.chars().count()+4)))))));
+    }
+    out.push_str(&border("┌","┬","┐")); out.push('\n');
+    let head:Vec<String>=headers.iter().enumerate().map(|(i,h)|{
+        let pad=widths[i].saturating_sub(h.chars().count());
+        format!(" {}{} ",bold(&cyan(h))," ".repeat(pad))
+    }).collect();
+    out.push_str(&format!("{}{}{}
+",dim("│"),head.join(&dim("│")),dim("│")));
+    out.push_str(&border("├","┼","┤")); out.push('\n');
+    let inner=total-4;
+    for (ri,row) in rows.iter().enumerate(){
+        match row{
+            TableRow::Section(text,kind)=>{
+                let pad=inner.saturating_sub(text.chars().count());
+                out.push_str(&format!("{} {}{} {}
+",dim("│"),paint(*kind,&bold(text))," ".repeat(pad),dim("│")));
+            }
+            TableRow::Cells(cells)=>{
+                let wrapped:Vec<Vec<String>>=(0..headers.len()).map(|i|
+                    wrap_text(cells.get(i).map(|c|c.text.as_str()).unwrap_or(""),widths[i])).collect();
+                let height=wrapped.iter().map(|v|v.len()).max().unwrap_or(1);
+                for line in 0..height{
+                    let parts:Vec<String>=(0..headers.len()).map(|i|{
+                        let txt=wrapped[i].get(line).cloned().unwrap_or_default();
+                        let pad=widths[i].saturating_sub(txt.chars().count());
+                        let kind=cells.get(i).map(|c|c.kind).unwrap_or(0);
+                        format!(" {}{} ",paint(kind,&txt)," ".repeat(pad))
+                    }).collect();
+                    out.push_str(&format!("{}{}{}
+",dim("│"),parts.join(&dim("│")),dim("│")));
+                }
+            }
+        }
+        if ri+1<rows.len(){ out.push_str(&border("├","┼","┤")); out.push('\n'); }
+    }
+    out.push_str(&border("└","┴","┘")); out.push('\n');
+    out
+}
+fn print_table(title:Option<(&str,u8)>,headers:&[&str],rows:&[TableRow]){
+    print!("{}",render_table_width(title,headers,rows,terminal_width()));
+}
+fn ratio_kind(ok:usize,total:usize)->u8{
+    if total==0{3}else if ok*2>=total{1}else if ok==0{2}else{3}
 }
 struct Summary{ iran_ok:usize, iran_total:usize, world_ok:usize, world_total:usize }
 fn summarize(nodes:&[Node], cells:&BTreeMap<String,Cell>)->Summary{
@@ -382,32 +543,32 @@ fn full_check(host:&str, ports:&[u16], scope:&Scope, use_globalping:bool)->Resul
         std::thread::sleep(Duration::from_millis(1200)); // be gentle with the API
     }
 
-    // table: Iran first, then world
+    // ordered table: Iran section first (magenta), then world (cyan)
     let mut ordered=nodes.clone();
     ordered.sort_by_key(|n| if n.is_iran(){0}else{1});
     let main_tcp=format!("tcp:{}",ports.first().copied().unwrap_or(443));
-    println!("\n{}",bold(&format!("┌─ Results for {} ─────────────────────────────",host)));
-    println!("{:<26} {:<16} {:<17} {:<17} {:<17} {:<14}",
-        bold("Node"),bold("Location"),bold("Ping"),bold("DNS (A)"),bold(&main_tcp),bold("HTTP"));
-    println!("{}",dim(&"─".repeat(112)));
-    let mut last_iran=true;
+    let tcp_header=format!("TCP:{}",ports.first().copied().unwrap_or(443));
+    let mut rows:Vec<TableRow>=Vec::new();
+    let mut section_iran=false; let mut section_world=false;
     for n in &ordered{
-        if last_iran && !n.is_iran(){ println!("{}",dim("─ world nodes ─────────────────────────────────────────────────────────────")); last_iran=false; }
+        if n.is_iran() && !section_iran{
+            rows.push(TableRow::Section(format!("IRAN NODES ({})",iran_n),4)); section_iran=true;
+        }
+        if !n.is_iran() && !section_world{
+            rows.push(TableRow::Section(format!("WORLD NODES ({})",nodes.len()-iran_n),6)); section_world=true;
+        }
         let get=|k:&str| results.get(k).and_then(|m|m.get(&n.id)).cloned().unwrap_or(Cell{ok:None,text:"-".into()});
-        let loc=format!("{}, {}",n.city,n.country);
-        let loc=if loc.chars().count()>16{loc.chars().take(15).collect::<String>()+"…"}else{loc};
-        let flag=if n.is_iran(){magenta("IR")}else{dim(&n.cc.to_uppercase())};
-        println!("{} {:<23} {:<16} {} {} {} {}",
-            flag, n.id.replace(".node.check-host.net",""), loc,
-            cell_disp(&get("ping"),17), cell_disp(&get("dns"),17),
-            cell_disp(&get(&main_tcp),17), cell_disp(&get("http"),14));
+        rows.push(TableRow::Cells(vec![
+            tc_kind(format!("{} {}",n.cc.to_uppercase(),n.id.replace(".node.check-host.net","")),
+                    if n.is_iran(){4}else{6}),
+            tc(format!("{}, {}",n.city,n.country)),
+            tc_cell(&get("ping")), tc_cell(&get("dns")),
+            tc_cell(&get(&main_tcp)), tc_cell(&get("http")),
+        ]));
     }
-    // extra ports / udp summary
-    for (label,cells) in &results{
-        if ["ping","dns","http"].contains(&label.as_str()) || *label==main_tcp {continue;}
-        let s=summarize(&nodes,cells);
-        println!("{} {:<10} Iran {}/{} ok · World {}/{} ok",cyan("•"),label,s.iran_ok,s.iran_total,s.world_ok,s.world_total);
-    }
+    if rows.is_empty(){ rows.push(TableRow::Cells(vec![tc("no nodes"),tc("-"),tc("-"),tc("-"),tc("-"),tc("-")])); }
+    print_table(Some((&format!("Results for {}",host),6)),
+        &["Node","Location","Ping","DNS (A)",&tcp_header,"HTTP"],&rows);
 
     // DNS poisoning: only the filter-page range is a hard signal.
     // A different Iran answer can be legit GeoDNS/CDN, so it is info only.
@@ -422,18 +583,30 @@ fn full_check(host:&str, ports:&[u16], scope:&Scope, use_globalping:bool)->Resul
         }
     }}}
 
-    // verdict
-    println!("\n{}",bold("═══ Filtering verdict ═══"));
+    // verdict + summary table for every completed check
+    println!("
+{}",bold("═══ Filtering verdict ═══"));
     if !missing.is_empty(){
         println!("{} checks not run / failed: {}",yellow("⚠"),missing.join(", "));
     }
     let mut summaries:Vec<(String,Summary)>=Vec::new();
-    for label in ["ping","dns","http",main_tcp.as_str()]{
+    let mut summary_rows:Vec<TableRow>=Vec::new();
+    for (label,_) in &jobs{
         if let Some(cells)=results.get(label){
             let s=summarize(&nodes,cells);
-            println!("{:<10} Iran {}/{} · World {}/{}",label,s.iran_ok,s.iran_total,s.world_ok,s.world_total);
-            summaries.push((label.to_string(),s));
+            summary_rows.push(TableRow::Cells(vec![
+                tc_kind(label.clone(),7),
+                tc_kind(format!("{}/{} ok",s.iran_ok,s.iran_total),ratio_kind(s.iran_ok,s.iran_total)),
+                tc_kind(format!("{}/{} ok",s.world_ok,s.world_total),ratio_kind(s.world_ok,s.world_total)),
+            ]));
+            if ["ping","dns","http"].contains(&label.as_str()) || *label==main_tcp{
+                summaries.push((label.clone(),s));
+            }
         }
+    }
+    if !summary_rows.is_empty(){
+        print_table(Some(("Check summary (Iran vs world)",4)),
+            &["Check","Iran","World"],&summary_rows);
     }
     if !poison.is_empty(){
         println!("{} DNS poisoning suspected:",red("⚠"));
@@ -448,19 +621,9 @@ fn full_check(host:&str, ports:&[u16], scope:&Scope, use_globalping:bool)->Resul
     if use_globalping{
         let gp_port=ports.first().copied().unwrap_or(443);
         let (gp_probes,gp_notes)=globalping_iran(host,gp_port);
-        println!("\n{}",bold("┌─ Globalping Iran (residential eyeball + datacenter) ─────────────"));
-        println!("{:<34} {:<11} {:<17} {:<17} {:<17}",
-            bold("Network (city)"),bold("Type"),bold("Ping"),bold("DNS (A)"),bold(&format!("HTTPS:{}",gp_port)));
-        println!("{}",dim(&"─".repeat(112)));
-        if gp_probes.is_empty(){ println!("{}",yellow("  no Globalping Iran probe results")); }
-        for p in &gp_probes{
-            let net=format!("{} ({})",p.network,p.city);
-            let net=if net.chars().count()>34{net.chars().take(33).collect::<String>()+"…"}else{net};
-            let typ=if p.eyeball{magenta("eyeball")}else{dim("datacenter")};
-            println!("{:<34} {:<11} {} {} {}",net,typ,
-                cell_disp(&p.ping,17),cell_disp(&p.dns,17),cell_disp(&p.http,17));
-        }
+        print_globalping_table(&gp_probes,gp_port);
         let (e_ok,e_total)=gp_counts(&gp_probes,true);
+
         let (d_ok,d_total)=gp_counts(&gp_probes,false);
         let (ep_ok,ep_total)=gp_signal(&gp_probes,true,"ping");
         println!("{} eyeball HTTPS {}/{} · eyeball ping {}/{} · datacenter HTTPS {}/{} ok",
@@ -629,6 +792,30 @@ fn gp_signal(probes:&[GpProbe], eyeball:bool, which:&str)->(usize,usize){
     (ok,total)
 }
 fn gp_counts(probes:&[GpProbe], eyeball:bool)->(usize,usize){ gp_signal(probes,eyeball,"http") }
+
+fn print_globalping_table(probes:&[GpProbe],port:u16){
+    let https=format!("HTTPS:{}",port);
+    let mut rows:Vec<TableRow>=Vec::new();
+    let mut section_eye=false; let mut section_dc=false;
+    for p in probes{
+        if p.eyeball && !section_eye{
+            rows.push(TableRow::Section("IRAN EYEBALL / HOME NETWORKS".into(),4)); section_eye=true;
+        }
+        if !p.eyeball && !section_dc{
+            rows.push(TableRow::Section("IRAN DATACENTER".into(),6)); section_dc=true;
+        }
+        rows.push(TableRow::Cells(vec![
+            tc(p.network.clone()), tc(p.city.clone()),
+            tc_kind(if p.eyeball{"eyeball"}else{"datacenter"},if p.eyeball{4}else{5}),
+            tc_cell(&p.ping), tc_cell(&p.dns), tc_cell(&p.http),
+        ]));
+    }
+    if rows.is_empty(){
+        rows.push(TableRow::Cells(vec![tc("no Globalping Iran probe results"),tc("-"),tc("-"),tc("-"),tc("-"),tc("-")]));
+    }
+    print_table(Some(("Globalping Iran",3)),
+        &["Network","City","Type","Ping","DNS (A)",&https],&rows);
+}
 /// (text,kind) home-user verdict from Globalping, None if no data.
 /// HTTPS failing while ping passes is NOT proof of filtering (the host may
 /// simply not serve HTTPS, as with tunnel endpoints) - it only becomes a
@@ -740,24 +927,27 @@ fn shaping_check(host:&str)->Result<(),String>{
                     }
                 }
             }
-            let show=|title:&str,rows:&[(Node,PingStats)]|{
-                println!("\n{}",bold(title));
-                println!("{:<8} {:<22} {:>10} {:>10} {:>10}","Node","Location","Avg","Loss","Jitter");
-                for (n,st) in rows{
-                    let avg=st.avg().map(|a|format!("{:.0}ms",a)).unwrap_or("timeout".into());
-                    let jit=st.jitter().map(|j|format!("{:.0}ms",j)).unwrap_or("-".into());
-                    let loss=format!("{:.0}% ({}/{})",st.loss_pct(),st.received,st.sent);
-                    let line=format!("{:<8} {:<22} {:>10} {:>10} {:>10}",
-                        n.id.split('.').next().unwrap_or(&n.id),
-                        format!("{}, {}",n.city,n.country),avg,loss,jit);
-                    if st.loss_pct()>25.0{println!("{}",red(&line));}
-                    else if st.loss_pct()>0.0{println!("{}",yellow(&line));}
-                    else{println!("{}",green(&line));}
+            let mut rows:Vec<TableRow>=Vec::new();
+            let add_section=|rows:&mut Vec<TableRow>,title:&str,kind:u8,data:&[(Node,PingStats)]|{
+                rows.push(TableRow::Section(title.to_string(),kind));
+                if data.is_empty(){
+                    rows.push(TableRow::Cells(vec![tc("no ping data"),tc("-"),tc("-"),tc("-"),tc("-")]));
                 }
-                if rows.is_empty(){println!("{}",yellow("  no ping data"));}
+                for (n,st) in data{
+                    let k=if st.loss_pct()>25.0{2}else if st.loss_pct()>0.0{3}else{1};
+                    rows.push(TableRow::Cells(vec![
+                        tc_kind(format!("{} {}",n.cc.to_uppercase(),n.id.split('.').next().unwrap_or(&n.id)),kind),
+                        tc(format!("{}, {}",n.city,n.country)),
+                        tc_kind(st.avg().map(|a|format!("{:.0}ms",a)).unwrap_or("timeout".into()),k),
+                        tc_kind(format!("{:.0}% ({}/{})",st.loss_pct(),st.received,st.sent),k),
+                        tc_kind(st.jitter().map(|j|format!("{:.0}ms",j)).unwrap_or("-".into()),k),
+                    ]));
+                }
             };
-            show("Iran nodes",&iran_stats);
-            show("World nodes",&world_stats);
+            add_section(&mut rows,&format!("IRAN NODES ({})",iran_stats.len()),4,&iran_stats);
+            add_section(&mut rows,&format!("WORLD NODES ({})",world_stats.len()),6,&world_stats);
+            print_table(Some(("Packet loss / jitter (check-host ping)",6)),
+                &["Node","Location","Avg","Loss","Jitter"],&rows);
             let ig=group_stats(iran_stats.iter().map(|(_,s)|s));
             let wg=group_stats(world_stats.iter().map(|(_,s)|s));
             println!("\nIran : {} nodes, loss {:.0}% ({}/{}), jitter {}",
@@ -801,14 +991,13 @@ fn shaping_check(host:&str)->Result<(),String>{
 fn print_mtr(result:&Json){
     let hops=result.get("hops").and_then(|h|h.as_arr()).cloned().unwrap_or_default();
     if hops.is_empty(){
-        // fall back to raw output, honestly labelled
         if let Some(raw)=result.get("rawOutput").and_then(|x|x.as_str()){
             if !raw.trim().is_empty(){ println!("{}",raw.trim()); return; }
         }
         println!("{}",yellow("  no hop data (probe may have failed)"));
         return;
     }
-    println!("{:<5} {:<38} {:>8} {:>9} {:>9}","Hop","Address","Loss","Avg","Best");
+    let mut rows:Vec<TableRow>=Vec::new();
     let mut losses:Vec<f64>=Vec::new();
     for (i,hop) in hops.iter().enumerate(){
         let addr=hop.get("resolvedAddress").and_then(|x|x.as_str())
@@ -819,16 +1008,16 @@ fn print_mtr(result:&Json){
         let avg=stats.and_then(|s|s.get("avg")).and_then(|x|x.as_num());
         let best=stats.and_then(|s|s.get("min")).and_then(|x|x.as_num());
         losses.push(loss.unwrap_or(0.0));
-        let line=format!("{:<5} {:<38} {:>8} {:>9} {:>9}",i+1,
-            addr.chars().take(38).collect::<String>(),
-            loss.map(|l|format!("{:.0}%",l)).unwrap_or("-".into()),
-            avg.map(|a|format!("{:.0}ms",a)).unwrap_or("-".into()),
-            best.map(|a|format!("{:.0}ms",a)).unwrap_or("-".into()));
-        match loss{ Some(l) if l>=50.0=>println!("{}",red(&line)),
-                    Some(l) if l>0.0=>println!("{}",yellow(&line)),
-                    _=>println!("{}",line) }
+        let k=match loss{Some(l) if l>=50.0=>2,Some(l) if l>0.0=>3,_=>1};
+        rows.push(TableRow::Cells(vec![
+            tc((i+1).to_string()), tc(addr),
+            tc_kind(loss.map(|l|format!("{:.0}%",l)).unwrap_or("-".into()),k),
+            tc_kind(avg.map(|a|format!("{:.0}ms",a)).unwrap_or("-".into()),k),
+            tc_kind(best.map(|a|format!("{:.0}ms",a)).unwrap_or("-".into()),k),
+        ]));
     }
-    // where does loss start and stay? first hop >=25% with the final hop also >=25%
+    print_table(Some(("MTR hops from Iran",4)),
+        &["Hop","Address","Loss","Avg","Best"],&rows);
     let final_loss=*losses.last().unwrap_or(&0.0);
     if final_loss>=25.0{
         if let Some(start)=losses.iter().position(|l|*l>=25.0){
@@ -842,182 +1031,42 @@ fn print_mtr(result:&Json){
     }
 }
 
-// ---------- local checks ----------
-fn resolve_ip(host:&str)->Result<IpAddr,String>{
-    if let Ok(ip)=host.parse::<IpAddr>(){ return Ok(ip); }
-    (host,443).to_socket_addrs().map_err(|e|format!("DNS resolve failed: {}",e))?
-        .next().map(|a|a.ip()).ok_or("no address".into())
-}
-fn client_hello(sni:&str)->Vec<u8>{
-    // Minimal TLS 1.2 ClientHello with SNI, enough to trigger DPI / get ServerHello.
-    let mut ext=Vec::new();
-    let name=sni.as_bytes();
-    let mut sni_ext=Vec::new();
-    sni_ext.extend_from_slice(&((name.len()+3) as u16).to_be_bytes());
-    sni_ext.push(0);
-    sni_ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
-    sni_ext.extend_from_slice(name);
-    ext.extend_from_slice(&0u16.to_be_bytes());
-    ext.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
-    ext.extend_from_slice(&sni_ext);
-    // supported_groups, ec_point_formats, signature_algorithms, ALPN, supported_versions
-    let add_ext=|ext:&mut Vec<u8>,typ:u16,data:&[u8]|{
-        ext.extend_from_slice(&typ.to_be_bytes());
-        ext.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        ext.extend_from_slice(data);
-    };
-    add_ext(&mut ext,10,&[0,6,0,0x1d,0,0x17,0,0x18]); // x25519, p256, p384
-    add_ext(&mut ext,11,&[1,0]);
-    add_ext(&mut ext,13,&[0,8,0x04,0x03,0x08,0x04,0x04,0x01,0x05,0x03]);
-    add_ext(&mut ext,16,&[0,12,2,b'h',b'2',8,b'h',b't',b't',b'p',b'/',b'1',b'.',b'1']);
-    let mut body=Vec::new();
-    body.extend_from_slice(&[0x03,0x03]); // TLS1.2
-    body.extend_from_slice(&[0x42u8;32]); // random
-    body.push(0); // session id len
-    let ciphers:[u16;2]=[0xc02f,0xc030]; // TLS1.2 only: enough for SNI/DPI probe
-    body.extend_from_slice(&((ciphers.len()*2) as u16).to_be_bytes());
-    for cs in ciphers{ body.extend_from_slice(&cs.to_be_bytes()); }
-    body.extend_from_slice(&[1,0]); // compression: null
-    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
-    body.extend_from_slice(&ext);
-    let mut hs=vec![0x01];
-    hs.extend_from_slice(&[(body.len()>>16) as u8,(body.len()>>8) as u8,body.len() as u8]);
-    hs.extend_from_slice(&body);
-    let mut rec=vec![0x16,0x03,0x01];
-    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
-    rec.extend_from_slice(&hs);
-    rec
-}
-fn sni_check(target:&str, sni:&str){
-    println!("\n{} SNI check: connect to {}:443 with SNI \"{}\" (from this server)",cyan("→"),target,sni);
-    let ip=match resolve_ip(target){Ok(i)=>i,Err(e)=>{println!("{} {}",red("✗"),e);return;}};
-    let addr=std::net::SocketAddr::new(ip,443);
-    let t0=Instant::now();
-    let mut stream=match TcpStream::connect_timeout(&addr,Duration::from_secs(8)){
-        Ok(s)=>s, Err(e)=>{println!("{} TCP connect failed: {} ({:?}) - IP/port blocked or down from here",red("✗"),e,t0.elapsed());return;}
-    };
-    println!("{} TCP connected to {} in {:?}",green("✓"),addr,t0.elapsed());
-    stream.set_read_timeout(Some(Duration::from_secs(8))).ok();
-    if let Err(e)=stream.write_all(&client_hello(sni)){ println!("{} write failed: {}",red("✗"),e); return; }
-    let mut buf=[0u8;1024];
-    match stream.read(&mut buf){
-        Ok(0)=>println!("{} connection closed without reply - possible SNI filtering (DPI reset/close)",yellow("⚠")),
-        Ok(n)=>{
-            match buf[0]{
-                0x16=>println!("{} ServerHello received ({} bytes) - SNI \"{}\" passes from here",green("✓"),n,sni),
-                0x15=>println!("{} TLS alert received - server rejected handshake (SNI may not match this server, not necessarily filtering)",yellow("⚠")),
-                _=>println!("{} unexpected reply first byte 0x{:02x} ({} bytes)",yellow("⚠"),buf[0],n),
-            }
-        }
-        Err(e)=>println!("{} no reply / reset: {} - possible SNI filtering if TCP connected fine",yellow("⚠"),e),
-    }
-    println!("{}",dim("Tip: compare with a known-good SNI and a known-filtered SNI to the same IP."));
-}
-fn traceroute(host:&str){
-    if host.starts_with('-'){ println!("{} invalid host",red("✗")); return; }
-    println!("\n{} Traceroute to {} (from this server)",cyan("→"),host);
-    for (bin,args) in [("traceroute",vec!["-n","-w","2","-q","1","-m","20","--",host]),
-                       ("tracepath",vec!["-n","-m","20",host]),
-                       ("mtr",vec!["--report","--report-cycles","1","-n","--",host])]{
-        match Command::new(bin).args(&args).stdin(Stdio::null()).output(){
-            Ok(out)=>{
-                print!("{}",String::from_utf8_lossy(&out.stdout));
-                let err=String::from_utf8_lossy(&out.stderr);
-                if !err.trim().is_empty(){ eprint!("{}",err); }
-                return;
-            }
-            Err(_)=>continue,
-        }
-    }
-    println!("{} no traceroute/tracepath/mtr found. Install: apt install traceroute",red("✗"));
-}
-fn parse_range(s:&str)->Result<Vec<Ipv4Addr>,String>{
-    let s=s.trim();
-    if let Some((ip,prefix))=s.split_once('/'){
-        let base:Ipv4Addr=ip.parse().map_err(|_|"bad CIDR IP")?;
-        let p:u32=prefix.parse().map_err(|_|"bad CIDR prefix")?;
-        if p>32{return Err("prefix > 32".into());}
-        let count=1u64<<(32-p);
-        if count>256{return Err(format!("range too big ({} IPs) - max 256, use /24 or smaller",count));}
-        let mask=if p==0{0}else{u32::MAX<<(32-p)};
-        let start=u32::from(base)&mask;
-        return Ok((0..count as u32).map(|i|Ipv4Addr::from(start+i)).collect());
-    }
-    if let Some((a,b))=s.split_once('-'){
-        let a:Ipv4Addr=a.trim().parse().map_err(|_|"bad start IP")?;
-        let b:Ipv4Addr=b.trim().parse().map_err(|_|"bad end IP")?;
-        let (a,b)=(u32::from(a),u32::from(b));
-        if b<a{return Err("end before start".into());}
-        if (b-a+1)>256{return Err(format!("range too big ({} IPs) - max 256",b-a+1));}
-        return Ok((a..=b).map(Ipv4Addr::from).collect());
-    }
-    let ip:Ipv4Addr=s.parse().map_err(|_|"expected CIDR (1.2.3.0/24), range (1.2.3.1-1.2.3.50) or single IP")?;
-    Ok(vec![ip])
-}
-fn ip_scan(range:&str, port:u16){
-    let ips=match parse_range(range){Ok(v)=>v,Err(e)=>{println!("{} {}",red("✗"),e);return;}};
-    println!("\n{} Scanning {} IPs on TCP port {} from this server (max 256 IPs)...",cyan("→"),ips.len(),port);
-    let results=Arc::new(Mutex::new(Vec::new()));
-    let queue=Arc::new(Mutex::new(std::collections::VecDeque::from(ips)));
-    let mut handles=Vec::new();
-    for _ in 0..32{
-        let (q,r)=(queue.clone(),results.clone());
-        handles.push(std::thread::spawn(move||loop{
-            let ip={let mut g=q.lock().unwrap(); g.pop_front()};
-            let ip=match ip{Some(i)=>i,None=>break};
-            let addr=std::net::SocketAddr::new(IpAddr::V4(ip),port);
-            let t0=Instant::now();
-            let st=match TcpStream::connect_timeout(&addr,Duration::from_millis(2000)){
-                Ok(_)=>format!("open {}ms",t0.elapsed().as_millis()),
-                Err(e)=>if e.kind()==io::ErrorKind::ConnectionRefused{"closed (refused)".into()}
-                         else{"filtered/timeout".into()},
-            };
-            r.lock().unwrap().push((ip,st));
-        }));
-    }
-    for h in handles{ h.join().ok(); }
-    let mut v=results.lock().unwrap().clone();
-    v.sort_by_key(|(ip,_)|u32::from(*ip));
-    let open=v.iter().filter(|(_,s)|s.starts_with("open")).count();
-    for (ip,st) in &v{
-        let disp=if st.starts_with("open"){green(st)}else if st.starts_with("closed"){yellow(st)}else{red(st)};
-        println!("  {:<16} {}",ip,disp);
-    }
-    println!("{} {}/{} open on port {}",bold("Summary:"),open,v.len(),port);
-}
-
 // ---------- menu / CLI ----------
 fn prompt(label:&str)->String{
     print!("{} ",cyan(label)); io::stdout().flush().ok();
     let mut s=String::new(); io::stdin().read_line(&mut s).ok(); s.trim().to_string()
 }
+fn prompt_host()->Option<String>{
+    match resolve_host_input(&prompt("Host (Enter = this server's public IP):")){
+        Ok(h)=>Some(h),
+        Err(e)=>{println!("{} {}",red("✗"),e);None}
+    }
+}
 fn banner(){
-    println!("\n{}",cyan("╔══════════════════════════════════════════════════╗"));
-    println!("{}",cyan("║        filter-check-rust  v0.1.0                 ║"));
-    println!("{}",cyan("║  Ping/DNS/TCP/HTTP/UDP world+Iran + Globalping IR ║"));
-    println!("{}",cyan("║  + Iran filtering verdict + local SNI/traceroute ║"));
+    println!("
+{}",cyan("╔══════════════════════════════════════════════════╗"));
+    println!("{}",cyan(&format!("║        filter-check-rust  v{:<22}║",VERSION)));
+    println!("{}",cyan("║ Ping/DNS/TCP/HTTP/UDP world+Iran + Globalping IR ║"));
+    println!("{}",cyan("║  + Iran filtering verdict + shaping/MTR check    ║"));
     println!("{}",cyan("╚══════════════════════════════════════════════════╝"));
 }
 fn menu(){
     banner();
     let mut use_globalping=true;
     loop{
-        println!("\n{}",bold("Menu"));
+        println!("
+{}",bold("Menu"));
         println!("  {} Full check (ping+DNS+TCP+HTTP+UDP, all nodes)",green("1)"));
         println!("  {} Full check (Iran + world sample, gentler on rate limit)",green("2)"));
         println!("  {} Iran nodes only",green("3)"));
-        println!("  {} SNI check (local, from this server)",green("4)"));
-        println!("  {} Traceroute (local)",green("5)"));
-        println!("  {} IP range scan (local, max 256 IPs)",green("6)"));
-        println!("  {} Shaping check (loss/jitter + MTR from Iran)",green("7)"));
-        println!("  {} Globalping Iran checks: {} (toggle)",green("8)"),if use_globalping{green("ON")}else{red("OFF")});
-        println!("  {} Uninstall",yellow("9)"));
+        println!("  {} Shaping check (loss/jitter + MTR from Iran)",green("4)"));
+        println!("  {} Globalping Iran checks: {} (toggle)",green("5)"),if use_globalping{green("ON")}else{red("OFF")});
+        println!("  {} Uninstall",yellow("6)"));
         println!("  {} Exit",red("0)"));
         let choice=prompt("Choice:");
         match choice.as_str(){
             "1"|"2"|"3"=>{
-                let host=match validate_host(&prompt("Host (IP or domain):")){
-                    Ok(h)=>h, Err(e)=>{println!("{} {}",red("✗"),e);continue;} };
+                let Some(host)=prompt_host() else{continue};
                 let p=prompt("Extra port (Enter = 443,80,8443 only):");
                 let mut ports=vec![443,80,8443];
                 if !p.is_empty(){ match p.parse::<u16>(){
@@ -1026,16 +1075,11 @@ fn menu(){
                 let scope=match choice.as_str(){"1"=>Scope::All,"3"=>Scope::IranOnly,_=>Scope::Sample};
                 if let Err(e)=full_check(&host,&ports,&scope,use_globalping){ println!("{} {}",red("✗"),e); }
             }
-            "4"=>{ let t=prompt("Target IP/host:"); let s=prompt("SNI domain:"); if !t.is_empty()&&!s.is_empty(){sni_check(&t,&s);} }
-            "5"=>{ let h=prompt("Host:"); if !h.is_empty(){traceroute(&h);} }
-            "6"=>{ let r=prompt("Range (CIDR or a-b):"); let p=prompt("Port (Enter=443):");
-                   ip_scan(&r,p.parse().unwrap_or(443)); }
-            "7"=>{ let host=match validate_host(&prompt("Host (IP or domain):")){
-                       Ok(h)=>h, Err(e)=>{println!("{} {}",red("✗"),e);continue;} };
+            "4"=>{ let Some(host)=prompt_host() else{continue};
                    if let Err(e)=shaping_check(&host){ println!("{} {}",red("✗"),e); } }
-            "8"=>{ use_globalping=!use_globalping;
+            "5"=>{ use_globalping=!use_globalping;
                    println!("Globalping Iran checks {}",if use_globalping{"ON"}else{"OFF"}); }
-            "9"=>{ uninstall(); return; }
+            "6"=>{ uninstall(); return; }
             "0"|""=>return,
             _=>println!("{}",yellow("Invalid choice")),
         }
@@ -1055,15 +1099,48 @@ fn usage(){
     println!("filter-check-rust v{} - host + Iran filtering checker",VERSION);
     println!("Usage:");
     println!("  filter-check                      interactive menu");
-    println!("  filter-check check <host> [port] [--all|--iran] [--no-globalping]");
-    println!("                       full check (default: Iran+world sample + Globalping Iran)");
-    println!("  filter-check globalping <host> [port]   Globalping Iran probes only");
-    println!("  filter-check shaping <host>    loss/jitter (Iran vs world) + MTR from Iran");
-    println!("  filter-check sni <ip/host> <sni-domain>");
-    println!("  filter-check traceroute <host>");
-    println!("  filter-check scan <cidr|range> [port]");
+    println!("  filter-check check [host] [port] [--all|--iran] [--no-globalping]");
+    println!("                       full check (default: Iran+world sample + Globalping Iran;");
+    println!("                       no host = this server's public IP, auto-detected)");
+    println!("  filter-check globalping [host] [port]   Globalping Iran probes only");
+    println!("  filter-check shaping [host]    loss/jitter (Iran vs world) + MTR from Iran");
+    println!("                       (no host = this server's public IP)");
     println!("  filter-check nodes                list check-host.net nodes");
     println!("  filter-check uninstall");
+}
+/// Parse `[host] [port] [flags...]`; host omitted/empty = auto public IP.
+fn parse_host_port_flags(args:&[String])->Result<(String,Vec<u16>,Scope,bool),String>{
+    let mut host:Option<String>=None;
+    let mut ports=vec![443,80,8443];
+    let mut scope=Scope::Sample;
+    let mut use_globalping=true;
+    for a in args{
+        match a.as_str(){
+            "--all"=>scope=Scope::All,
+            "--iran"=>scope=Scope::IranOnly,
+            "--no-globalping"=>use_globalping=false,
+            "--globalping"=>use_globalping=true,
+            _ if a.starts_with("--")=>return Err(format!("unknown flag: {}",a)),
+            _=>{
+                if host.is_some(){
+                    match a.parse::<u16>(){
+                        Ok(n) if n>0=>{ if !ports.contains(&n){ports.insert(0,n);} }
+                        _=>return Err(format!("invalid port or extra argument: {}",a)),
+                    }
+                } else if a.chars().all(|c|c.is_ascii_digit()){
+                    // bare number first = port, host stays auto
+                    match a.parse::<u16>(){
+                        Ok(n) if n>0=>{ if !ports.contains(&n){ports.insert(0,n);} }
+                        _=>return Err(format!("invalid port: {}",a)),
+                    }
+                } else {
+                    host=Some(validate_host(a)?);
+                }
+            }
+        }
+    }
+    let host=match host{ Some(h)=>h, None=>resolve_host_input("")? };
+    Ok((host,ports,scope,use_globalping))
 }
 fn main(){
     let args:Vec<String>=std::env::args().skip(1).collect();
@@ -1072,48 +1149,30 @@ fn main(){
         Some("--help")|Some("-h")|Some("help")=>usage(),
         Some("--version")|Some("-V")=>println!("filter-check-rust {}",VERSION),
         Some("check")=>{
-            let host=match args.get(1){Some(h)=>match validate_host(h){
-                Ok(v)=>v,Err(e)=>{eprintln!("{} {}",red("✗"),e);std::process::exit(2);}},
-                None=>{usage();return;}};
-            let mut ports=vec![443,80,8443];
-            let mut scope=Scope::Sample;
-            let mut use_globalping=true;
-            for a in &args[2..]{
-                match a.as_str(){ "--all"=>scope=Scope::All, "--iran"=>scope=Scope::IranOnly,
-                    "--no-globalping"=>use_globalping=false, "--globalping"=>use_globalping=true,
-                    _=>if let Ok(n)=a.parse::<u16>(){ if !ports.contains(&n){ports.insert(0,n);} } }
-            }
             banner();
+            let (host,ports,scope,use_globalping)=match parse_host_port_flags(&args[1..]){
+                Ok(v)=>v, Err(e)=>{eprintln!("{} {}",red("✗"),e);std::process::exit(2);}};
             if let Err(e)=full_check(&host,&ports,&scope,use_globalping){ eprintln!("{} {}",red("✗"),e); std::process::exit(1); }
         }
         Some("globalping")=>{
-            let host=match args.get(1){Some(h)=>match validate_host(h){
-                Ok(v)=>v,Err(e)=>{eprintln!("{} {}",red("✗"),e);std::process::exit(2);}},
-                None=>{usage();return;}};
-            let port=args.get(2).and_then(|p|p.parse::<u16>().ok()).filter(|n|*n>0).unwrap_or(443);
             banner();
+            let (host,ports,_,_)=match parse_host_port_flags(&args[1..]){
+                Ok(v)=>v, Err(e)=>{eprintln!("{} {}",red("✗"),e);std::process::exit(2);}};
+            let port=ports.first().copied().unwrap_or(443);
             let (probes,notes)=globalping_iran(&host,port);
-            println!("\n{}",bold("┌─ Globalping Iran (residential eyeball + datacenter) ─────────────"));
-            for pr in &probes{
-                println!("{:<34} {:<11} {} {} {}",format!("{} ({})",pr.network,pr.city),
-                    if pr.eyeball{"eyeball"}else{"datacenter"},
-                    cell_disp(&pr.ping,17),cell_disp(&pr.dns,17),cell_disp(&pr.http,17));
-            }
+            print_globalping_table(&probes,port);
             for n in &notes{ println!("{} {}",yellow("⚠"),n); }
             if let Some((t,k))=gp_home_verdict(&probes){
                 let v=match k{0=>green(&bold(&t)),1=>yellow(&bold(&t)),_=>red(&bold(&t))};
-                println!("\n{} {}",bold("Verdict:"),v);
+                println!("
+{} {}",bold("Verdict:"),v);
             }
         }
         Some("shaping")=>{
-            let host=match args.get(1){Some(h)=>match validate_host(h){
-                Ok(v)=>v,Err(e)=>{eprintln!("{} {}",red("✗"),e);std::process::exit(2);}},
-                None=>{usage();return;}};
+            let (host,_,_,_)=match parse_host_port_flags(&args[1..]){
+                Ok(v)=>v, Err(e)=>{eprintln!("{} {}",red("✗"),e);std::process::exit(2);}};
             if let Err(e)=shaping_check(&host){ eprintln!("{} {}",red("✗"),e); std::process::exit(1); }
         }
-        Some("sni")=>{ if args.len()>=3{sni_check(&args[1],&args[2]);}else{usage();} }
-        Some("traceroute")=>{ if args.len()>=2{traceroute(&args[1]);}else{usage();} }
-        Some("scan")=>{ if args.len()>=2{ip_scan(&args[1],args.get(2).and_then(|p|p.parse().ok()).unwrap_or(443));}else{usage();} }
         Some("nodes")=>match fetch_nodes(){
             Ok(v)=>{ for n in &v{ println!("{:<38} {} {}, {}",n.id,n.cc.to_uppercase(),n.city,n.country); }
                      println!("{} nodes total, {} Iran",v.len(),v.iter().filter(|n|n.is_iran()).count()); }
@@ -1130,16 +1189,6 @@ mod tests{
         let j=parse_json(r#"{"a":[1,2.5,"x",null,true],"b":{"c":"d"}}"#).unwrap();
         assert_eq!(j.get("b").unwrap().get("c").unwrap().as_str(),Some("d"));
         assert_eq!(j.get("a").unwrap().as_arr().unwrap().len(),5);
-    }
-    #[test] fn range_cap(){
-        assert!(parse_range("10.0.0.0/24").unwrap().len()==256);
-        assert!(parse_range("10.0.0.0/16").is_err());
-        assert!(parse_range("10.0.0.1-10.0.0.10").unwrap().len()==10);
-    }
-    #[test] fn hello_has_sni(){
-        let h=client_hello("example.com");
-        assert_eq!(h[0],0x16);
-        assert!(h.windows(11).any(|w|w==b"example.com"));
     }
     fn summ(io:usize,it:usize,wo:usize,wt:usize)->(String,Summary){
         ("x".into(),Summary{iran_ok:io,iran_total:it,world_ok:wo,world_total:wt}) }
@@ -1224,6 +1273,43 @@ mod tests{
         assert!(shaping_warning(&mk(32,32,Some(4.0)),&mk(56,56,Some(3.0))).is_none());
         let mut empty=GroupStats::default(); empty.nodes=0;
         assert!(shaping_warning(&empty,&mk(56,56,Some(3.0))).is_none());
+    }
+
+    #[test] fn table_borders_wrap_no_truncation(){
+        let rows=vec![
+            TableRow::Section("IRAN NODES (1)".into(),4),
+            TableRow::Cells(vec![tc("IR ir1"),tc("Tehran, Iran"),tc("89ms loss0%"),
+                tc("5.75.151.227"),tc("open 81ms"),tc("Connection reset by peer")]),
+            TableRow::Section("WORLD NODES (1)".into(),6),
+            TableRow::Cells(vec![tc("DE de1"),tc("Nuremberg, Germany"),tc("1ms loss0%"),
+                tc("5.75.151.227"),tc("open 1ms"),tc("200 12ms")]),
+        ];
+        let out=render_table_width(Some(("Results for example.com",6)),
+            &["Node","Location","Ping","DNS (A)","TCP:443","HTTP"],&rows,100);
+        for line in out.lines(){ assert!(line.chars().count()<=100,"too wide: {}",line); }
+        assert!(out.contains("┌")&&out.contains("┼")&&out.contains("┘"));
+        assert!(out.contains("Node")&&out.contains("Location")&&out.contains("TCP:443"));
+        assert!(out.contains("IRAN NODES")&&out.contains("WORLD NODES"));
+        assert!(out.contains("Nuremberg")&&out.contains("Germany")); // wrapped, not truncated
+        assert!(!out.contains('…'));
+        // narrow terminal still fits
+        let out=render_table_width(None,&["Node","Location","Ping","DNS (A)","TCP:443","HTTP"],&rows,80);
+        for line in out.lines(){ assert!(line.chars().count()<=80,"too wide: {}",line); }
+        // small summary table must not stretch to full terminal width
+        let rows=vec![TableRow::Cells(vec![tc("ping"),tc("7/8 ok"),tc("13/14 ok")])];
+        let out=render_table_width(None,&["Check","Iran","World"],&rows,120);
+        for line in out.lines(){ assert!(line.chars().count()<90,"summary too wide: {}",line); }
+    }
+    #[test] fn public_ip_parse_and_cli_args(){
+        assert_eq!(parse_public_ip("203.0.113.7\n").unwrap(),"203.0.113.7");
+        assert_eq!(parse_public_ip("ip: 2001:db8::1 done").unwrap(),"2001:db8::1");
+        assert!(parse_public_ip("no address here").is_none());
+        let (h,ports,scope,gp)=parse_host_port_flags(
+            &["example.com".into(),"2053".into(),"--iran".into(),"--no-globalping".into()]).unwrap();
+        assert_eq!(h,"example.com"); assert_eq!(ports[0],2053);
+        assert!(scope==Scope::IranOnly); assert!(!gp);
+        assert!(parse_host_port_flags(&["example.com".into(),"0".into()]).is_err());
+        assert!(parse_host_port_flags(&["example.com".into(),"--bogus".into()]).is_err());
     }
     #[test] fn ping_parse(){
         let v=parse_json(r#"[[["OK",0.044,"1.2.3.4"],["TIMEOUT",3.0]]]"#).unwrap();

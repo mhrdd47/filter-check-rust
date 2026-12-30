@@ -20,8 +20,11 @@ or a mismatch), the installer aborts and installs nothing.
 
 ## What it does
 
-Enter a host (IP or domain) and optional extra port. It runs **all checks
-together** via the free check-host.net API (no key):
+Enter a host (IP or domain) and optional extra port — or just press Enter
+and it auto-detects **this server's public IP** (shown before the check;
+behind NAT that is the egress IP, and on IPv6-only setups it may be an
+IPv6 address, so it can differ from your tunnel/listen IP). It runs **all
+checks together** via the free check-host.net API (no key):
 
 - **Ping** (RTT + packet loss), **DNS** (A record), **TCP** on 443/80/8443
   plus your port, **HTTP** status, **UDP**
@@ -43,7 +46,7 @@ Plus **Globalping Iran-only** checks (on by default, menu toggle / `--no-globalp
 - Final verdict combines both sources: eyeball probes blocked while
   datacenter probes pass is reported as **FILTERED for Iran home users**
 
-**Shaping check** (separate menu option 7 / `filter-check shaping <host>`,
+**Shaping check** (separate menu option 4 / `filter-check shaping [host]`,
 not part of the default full check):
 
 - **Packet loss + jitter**: from the check-host ping results (4 pings/node),
@@ -57,27 +60,34 @@ not part of the default full check):
 - This is an indication only — it does **not** measure upload/download
   speed or prove throttling; that needs real traffic (e.g. iperf) from Iran
 
-Local checks, run **from your own server** (so they see what your server sees):
+## Menu
 
-- **SNI check** — TLS ClientHello with a chosen SNI domain to target:443;
-  ServerHello = passes, reset/timeout after TCP connect = possible DPI filtering
-- **Traceroute** — uses system `traceroute`/`tracepath`/`mtr` if installed
-- **IP range scan** — CIDR or range, TCP connect scan, max 256 IPs,
-  open / closed / filtered per IP
+```
+1) Full check (ping+DNS+TCP+HTTP+UDP, all nodes)
+2) Full check (Iran + world sample, gentler on rate limit)
+3) Iran nodes only
+4) Shaping check (loss/jitter + MTR from Iran)
+5) Globalping Iran checks: ON/OFF (toggle)
+6) Uninstall
+0) Exit
+```
+
+Results print as ordered bordered tables (Node | Location | Ping | DNS |
+TCP | HTTP) with separate Iran / world / Globalping sections, sized to
+your terminal; long values wrap instead of being truncated.
 
 ## CLI
 
 ```bash
 filter-check                                   # interactive menu
+filter-check check                             # this server's public IP (auto)
 filter-check check example.com                 # Iran + world sample (default)
 filter-check check example.com 2053 --all      # all nodes, extra port 2053
 filter-check check example.com --iran          # Iran nodes only (+ Globalping Iran)
 filter-check check example.com --no-globalping # check-host only
 filter-check globalping example.com            # Globalping Iran probes only
 filter-check shaping example.com               # loss/jitter + MTR from Iran
-filter-check sni 1.2.3.4 example.com
-filter-check traceroute example.com
-filter-check scan 1.2.3.0/24 443
+filter-check shaping                           # shaping for this server's IP
 filter-check nodes
 filter-check uninstall
 ```
@@ -104,12 +114,10 @@ filter-check uninstall
   weights all signals, but trust TCP/HTTP more.
 - UDP result format from the API is not documented; unknown replies are
   shown as `unknown`, not guessed.
-- Local SNI/traceroute/scan results depend on where **your** server is:
-  from a Kharej server they show the Kharej view, not Iran's.
-- SNI check is a probe (TLS 1.2 ClientHello, no real key exchange); a TLS
-  alert can mean the SNI doesn't belong to that server, not filtering.
-  Compare a known-good and a known-filtered SNI against the same IP.
-- IP scan is capped at 256 IPs on purpose.
+- Auto-detected public IP comes from a public echo service
+  (api.ipify.org, fallbacks icanhazip.com / ifconfig.me). Behind NAT it is
+  the egress IP, not necessarily the IP your tunnel listens on; on
+  IPv6-only setups it may be IPv6. Enter the IP/domain manually if unsure.
 
 ## License
 
